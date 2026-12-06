@@ -88,6 +88,7 @@
             font-size: 13px; white-space: nowrap;
         }
         #voiceToggle[aria-pressed="true"] { background: #287b58; }
+        #screenShareMode { background: rgba(25,25,25,.92); color:#fff; border:1px solid rgba(255,255,255,.25); border-radius:6px; padding:9px 8px; font:13px monospace; max-width:190px; }
         #shareScreenBtn { background: rgba(25, 25, 25, .88); color: #fff; border: 1px solid rgba(255,255,255,.25); border-radius: 6px; padding: 9px 12px; cursor: pointer; font: 13px monospace; }
         #shareScreenBtn[aria-pressed="true"] { background: #8a3d32; }
         #sitToggleBtn { background: rgba(25,25,25,.88); color:#fff; border:1px solid rgba(255,255,255,.25); border-radius:6px; padding:9px 12px; cursor:pointer; font:13px monospace; white-space:nowrap; }
@@ -99,7 +100,8 @@
                 top: 12px; left: 12px; right: 12px;
                 max-width: none; gap: 7px; padding: 6px 8px;
             }
-            #voiceToggle, #shareScreenBtn, #sitToggleBtn { font-size: 11px; padding: 7px 8px; }
+            #voiceToggle, #shareScreenBtn, #sitToggleBtn, #screenShareMode { font-size: 11px; padding: 7px 8px; }
+            #screenShareMode { max-width:150px; }
             #voiceStatus { font-size: 10px; }
         }
 
@@ -172,6 +174,10 @@
     <button id="fullscreenBtn" type="button">🔲 Fullscreen</button>
     <div id="voiceChatPanel">
         <button id="voiceToggle" type="button" aria-pressed="false">🎙 Enable microphone</button>
+        <select id="screenShareMode" aria-label="Screen sharing display style" title="Choose how your shared screen appears to other visitors">
+            <option value="tablet">Handheld tablet</option>
+            <option value="stand">Large screen on stand</option>
+        </select>
         <button id="shareScreenBtn" type="button" aria-pressed="false">▣ Share tab</button>
         <button id="sitToggleBtn" type="button" aria-pressed="false" title="Sit down or stand up (C)">↓ Sit (C)</button>
         <span id="voiceStatus" aria-live="polite">Voice chat off</span>
@@ -213,6 +219,7 @@
         const remoteVisitors = new Map();
         // Cache share-state messages that arrive before the remote avatar is created.
         const pendingScreenShareStates = new Map();
+        let localScreenShareMode = 'tablet';
         let lastPositionBroadcast = 0;
 
         // Proximity voice chat: audio is sent peer-to-peer with WebRTC.
@@ -608,17 +615,21 @@
             }
         }
 
-        function setRemoteScreenVisible(peerId, visible) {
+        function setRemoteScreenVisible(peerId, visible, mode) {
+            const displayMode = mode === 'stand' ? 'stand' : (mode === 'tablet' ? 'tablet' : null);
             const visitor = remoteVisitors.get(peerId);
             if (!visitor) {
-                pendingScreenShareStates.set(peerId, !!visible);
+                pendingScreenShareStates.set(peerId, { sharing: !!visible, mode: displayMode || 'tablet' });
                 return;
             }
             pendingScreenShareStates.delete(peerId);
+            if (displayMode) visitor.screenSharingMode = displayMode;
             visitor.screenSharing = !!visible;
-            if (visitor.tabletGroup) visitor.tabletGroup.visible = !!visible;
-            if (visitor.leftHand) visitor.leftHand.visible = !!visible;
-            if (visitor.rightHand) visitor.rightHand.visible = !!visible;
+            const useStand = visitor.screenSharingMode === 'stand';
+            if (visitor.tabletGroup) visitor.tabletGroup.visible = !!visible && !useStand;
+            if (visitor.largeScreenGroup) visitor.largeScreenGroup.visible = !!visible && useStand;
+            if (visitor.leftHand) visitor.leftHand.visible = !!visible && !useStand;
+            if (visitor.rightHand) visitor.rightHand.visible = !!visible && !useStand;
         }
 
         function attachRemoteScreen(peerId, event) {
@@ -688,7 +699,7 @@
                 if (multiplayerChannel && multiplayerReady) {
                     multiplayerChannel.send({
                         type: 'broadcast', event: 'screen-share-state',
-                        payload: { from: visitorId, to: peerId, sharing: false }
+                        payload: { from: visitorId, to: peerId, sharing: false, mode: localScreenShareMode }
                     });
                 }
             }
@@ -710,6 +721,8 @@
                 return;
             }
             try {
+                const modePicker = document.getElementById('screenShareMode');
+                localScreenShareMode = modePicker && modePicker.value === 'stand' ? 'stand' : 'tablet';
                 // The browser's own picker lets the visitor choose a tab, window or screen.
                 const stream = await navigator.mediaDevices.getDisplayMedia({
                     video: { frameRate: { ideal: 15, max: 30 } },
@@ -744,7 +757,7 @@
                     if (multiplayerChannel && multiplayerReady) {
                         multiplayerChannel.send({
                             type: 'broadcast', event: 'screen-share-state',
-                            payload: { from: visitorId, to: peerId, sharing: true }
+                            payload: { from: visitorId, to: peerId, sharing: true, mode: localScreenShareMode }
                         });
                     }
                 }
@@ -1061,6 +1074,32 @@
             tabletGroup.visible = false;
             group.add(tabletGroup);
 
+            // Optional freestanding presentation display beside the sharer.
+            // Its width is 5 local units: approximately 2.5 times the avatar's height.
+            const largeScreenGroup = new THREE.Group();
+            largeScreenGroup.position.set(2.85, 0, -0.22);
+            const largeFrame = new THREE.Mesh(
+                new THREE.BoxGeometry(5.0, 3.25, 0.12),
+                new THREE.MeshBasicMaterial({ color: 0x17191d })
+            );
+            largeFrame.position.set(0, 1.88, 0);
+            largeScreenGroup.add(largeFrame);
+            const largeScreen = new THREE.Mesh(
+                new THREE.PlaneGeometry(4.78, 3.03),
+                screenMaterial
+            );
+            largeScreen.position.set(0, 1.88, -0.066);
+            largeScreenGroup.add(largeScreen);
+            const standMaterial = new THREE.MeshBasicMaterial({ color: 0x34383e });
+            const standPole = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.09, 1.75, 8), standMaterial);
+            standPole.position.set(0, 0.88, 0.10);
+            largeScreenGroup.add(standPole);
+            const standBase = new THREE.Mesh(new THREE.BoxGeometry(1.35, 0.12, 0.72), standMaterial);
+            standBase.position.set(0, 0.08, 0.10);
+            largeScreenGroup.add(standBase);
+            largeScreenGroup.visible = false;
+            group.add(largeScreenGroup);
+
             const handMaterial = new THREE.MeshBasicMaterial({ color });
             const leftHand = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 6), handMaterial);
             const rightHand = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 6), handMaterial);
@@ -1087,8 +1126,8 @@
             const visitor = {
                 group, label, name: name || 'Visitor',
                 torso, leftArm, rightArm, leftLeg, rightLeg, mouth,
-                tabletGroup, screenMaterial, screenVideo: null, screenTexture: null,
-                head, eyeMeshes, mouth, label, leftHand, rightHand, screenSharing: false, sitting: false,
+                tabletGroup, largeScreenGroup, screenMaterial, screenVideo: null, screenTexture: null,
+                head, eyeMeshes, mouth, label, leftHand, rightHand, screenSharing: false, screenSharingMode: 'tablet', sitting: false,
                 audioLevel: 0,
                 isMobile: false,
                 nextFootstepAt: 0,
@@ -1097,9 +1136,9 @@
             };
             remoteVisitors.set(id, visitor);
             if (pendingScreenShareStates.has(id)) {
-                const isSharing = pendingScreenShareStates.get(id);
+                const pending = pendingScreenShareStates.get(id);
                 pendingScreenShareStates.delete(id);
-                setRemoteScreenVisible(id, isSharing);
+                setRemoteScreenVisible(id, pending.sharing, pending.mode);
             }
             return visitor;
         }
@@ -1446,7 +1485,7 @@
                 .on('broadcast', { event: 'voice-signal' }, ({ payload }) => handleVoiceSignal(payload))
                 .on('broadcast', { event: 'screen-share-state' }, ({ payload }) => {
                     if (!payload || payload.to !== visitorId || !payload.from) return;
-                    setRemoteScreenVisible(payload.from, payload.sharing === true);
+                    setRemoteScreenVisible(payload.from, payload.sharing === true, payload.mode);
                 })
                 .subscribe(async status => {
                     if (status === 'SUBSCRIBED') {
