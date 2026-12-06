@@ -611,10 +611,18 @@
             texture.wrapS = THREE.RepeatWrapping;
             texture.repeat.x = -1;
             texture.offset.x = 1;
-            if ('encoding' in texture) texture.encoding = THREE.sRGBEncoding;
+            // Preserve the screen's intended display brightness and avoid an extra
+            // tone-mapping pass darkening the shared browser image.
+            if ('colorSpace' in texture && THREE.SRGBColorSpace) {
+                texture.colorSpace = THREE.SRGBColorSpace;
+            } else if ('encoding' in texture && THREE.sRGBEncoding) {
+                texture.encoding = THREE.sRGBEncoding;
+            }
+            texture.needsUpdate = true;
             visitor.screenTexture = texture;
             visitor.screenMaterial.map = texture;
-            visitor.screenMaterial.color.set(0xffffff);
+            visitor.screenMaterial.color.setRGB(1.18, 1.18, 1.18);
+            visitor.screenMaterial.toneMapped = false;
             visitor.screenMaterial.needsUpdate = true;
             // The explicit state message is authoritative, but also recover if it was
             // missed or arrived before the avatar existed: a live, unmuted incoming
@@ -992,7 +1000,7 @@
                 new THREE.MeshBasicMaterial({ color: 0x17191d })
             );
             tabletGroup.add(tabletFrame);
-            const screenMaterial = new THREE.MeshBasicMaterial({ color: 0x080a0d, side: THREE.DoubleSide });
+            const screenMaterial = new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide, toneMapped: false });
             const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.605, 0.355), screenMaterial);
             screen.position.set(0, 0, -0.024);
             tabletGroup.add(screen);
