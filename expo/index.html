@@ -75,7 +75,7 @@
 
         #voiceChatPanel {
             position: fixed; top: 20px; left: 20px; z-index: 1200;
-            display: flex; align-items: center; gap: 9px;
+            display: flex; align-items: center; flex-wrap: wrap; gap: 9px;
             max-width: calc(100vw - 170px);
             padding: 8px 10px; border-radius: 5px;
             background: rgba(0, 0, 0, 0.72); color: #fff;
@@ -92,6 +92,7 @@
         #shareScreenBtn[aria-pressed="true"] { background: #8a3d32; }
         #sitToggleBtn { background: rgba(25,25,25,.88); color:#fff; border:1px solid rgba(255,255,255,.25); border-radius:6px; padding:9px 12px; cursor:pointer; font:13px monospace; white-space:nowrap; }
         #sitToggleBtn[aria-pressed="true"] { background:#287b58; }
+        #sitToggleBtn { touch-action: manipulation; -webkit-tap-highlight-color: transparent; position: relative; z-index: 1202; }
         #voiceStatus { font-size: 11px; line-height: 1.3; }
         @media (max-width: 600px) {
             #voiceChatPanel {
@@ -172,7 +173,7 @@
     <div id="voiceChatPanel">
         <button id="voiceToggle" type="button" aria-pressed="false">🎙 Enable microphone</button>
         <button id="shareScreenBtn" type="button" aria-pressed="false">▣ Share tab</button>
-        <button id="sitToggleBtn" type="button" aria-pressed="false" title="Sit on your folding stool (C)">🪑 Sit (C)</button>
+        <button id="sitToggleBtn" type="button" aria-pressed="false" title="Sit down or stand up (C)">↓ Sit (C)</button>
         <span id="voiceStatus" aria-live="polite">Voice chat off</span>
     </div>
     <div id="videoControls">
@@ -604,7 +605,8 @@
             visitor.screenMaterial.map = texture;
             visitor.screenMaterial.color.set(0xffffff);
             visitor.screenMaterial.needsUpdate = true;
-            setRemoteScreenVisible(peerId, true);
+            // Visibility is controlled by the explicit screen-share-state message.
+            // A reserved video transceiver can exist even when this visitor is not sharing.
             event.track.onended = () => setRemoteScreenVisible(peerId, false);
         }
 
@@ -857,6 +859,14 @@
             if (button) button.addEventListener('click', toggleVoiceChat);
             const shareButton = document.getElementById('shareScreenBtn');
             if (shareButton) shareButton.addEventListener('click', toggleScreenShare);
+            const sitButton = document.getElementById('sitToggleBtn');
+            if (sitButton) {
+                sitButton.addEventListener('click', event => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    toggleSitting();
+                });
+            }
             setVoiceStatus('Microphone off · enable to talk');
             setInterval(updateProximityVoice, 300);
             window.addEventListener('beforeunload', () => {
@@ -926,14 +936,17 @@
             const pupilMaterial = new THREE.MeshBasicMaterial({ color: 0x111111 });
             const eyeGeometry = new THREE.SphereGeometry(0.035, 8, 6);
             const pupilGeometry = new THREE.SphereGeometry(0.018, 8, 6);
+            const eyeMeshes = [];
             [-1, 1].forEach(side => {
                 const eye = new THREE.Mesh(eyeGeometry, eyeWhiteMaterial);
                 eye.position.set(side * 0.065, 1.665, -0.145);
                 group.add(eye);
+                eyeMeshes.push(eye);
 
                 const pupil = new THREE.Mesh(pupilGeometry, pupilMaterial);
                 pupil.position.set(side * 0.065, 1.665, -0.176);
                 group.add(pupil);
+                eyeMeshes.push(pupil);
             });
 
             // Mouth opens and closes according to the incoming voice audio level.
@@ -985,35 +998,6 @@
             rightHand.visible = false;
             group.add(leftHand, rightHand);
 
-            // A compact folding stool is always carried on the avatar's back.
-            const stoolPack = new THREE.Group();
-            const packMaterial = new THREE.MeshBasicMaterial({ color: 0x30343a });
-            const metalMaterial = new THREE.MeshBasicMaterial({ color: 0x9aa1a9 });
-            const foldedSeat = new THREE.Mesh(new THREE.BoxGeometry(0.30, 0.42, 0.075), packMaterial);
-            foldedSeat.position.set(0, 0.92, 0.145);
-            stoolPack.add(foldedSeat);
-            const foldedLegA = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.48, 0.035), metalMaterial);
-            foldedLegA.position.set(-0.10, 0.92, 0.20);
-            const foldedLegB = foldedLegA.clone();
-            foldedLegB.position.x = 0.10;
-            stoolPack.add(foldedLegA, foldedLegB);
-            // Deployed seat and short legs are shown only while sitting.
-            const deployedSeat = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.055, 0.42), packMaterial);
-            deployedSeat.position.set(0, 0.43, 0.02);
-            stoolPack.add(deployedSeat);
-            const deployedLegs = [];
-            [-0.18, 0.18].forEach(x => [-0.14, 0.14].forEach(z => {
-                const leg = new THREE.Mesh(new THREE.BoxGeometry(0.025, 0.38, 0.025), metalMaterial);
-                leg.position.set(x, 0.22, z);
-                stoolPack.add(leg);
-                deployedLegs.push(leg);
-            }));
-            const foldedParts = [foldedSeat, foldedLegA, foldedLegB];
-            foldedParts.forEach(part => part.visible = true);
-            deployedSeat.visible = false;
-            deployedLegs.forEach(part => part.visible = false);
-            group.add(stoolPack);
-
             const leftLeg = makeStickLine(group, color, [
                 new THREE.Vector3(0, 0.72, 0), new THREE.Vector3(-0.16, 0, 0)
             ]);
@@ -1032,7 +1016,7 @@
                 group, label, name: name || 'Visitor',
                 torso, leftArm, rightArm, leftLeg, rightLeg, mouth,
                 tabletGroup, screenMaterial, screenVideo: null, screenTexture: null,
-                leftHand, rightHand, stoolPack, foldedParts, deployedSeat, deployedLegs, screenSharing: false, sitting: false,
+                head, eyeMeshes, mouth, label, leftHand, rightHand, screenSharing: false, sitting: false,
                 audioLevel: 0,
                 isMobile: false,
                 nextFootstepAt: 0,
@@ -1049,11 +1033,6 @@
             const visitor = createRemoteVisitor(payload.id, payload.name);
             visitor.isMobile = payload.isMobile === true;
             visitor.sitting = payload.sitting === true;
-            if (visitor.stoolPack) {
-                visitor.foldedParts.forEach(part => part.visible = !visitor.sitting);
-                visitor.deployedSeat.visible = visitor.sitting;
-                visitor.deployedLegs.forEach(part => part.visible = visitor.sitting);
-            }
             const oldX = visitor.group.position.x;
             const oldZ = visitor.group.position.z;
             visitor.group.position.x = payload.x;
@@ -1061,7 +1040,11 @@
             // The avatar is scaled so its head aligns with a visitor's normal eye height
             // when standing on the floor (camera eye level y=2.5).
             // Offset the whole figure by the visitor's change in height.
-            if (Number.isFinite(payload.y)) {
+            if (visitor.sitting) {
+                // Keep the seated body grounded; the head/torso are lowered locally
+                // so the avatar's eyes remain at the seated camera height.
+                visitor.group.position.y = AVATAR_FLOOR_Y + (getCotopaxiGroundHeight(payload.x, payload.z) - (-7.49));
+            } else if (Number.isFinite(payload.y)) {
                 visitor.group.position.y = AVATAR_FLOOR_Y + (payload.y - 2.5);
             }
 
@@ -1133,17 +1116,27 @@
                 const swing = visitor.walking ? Math.sin(visitor.walkPhase) * 0.28 : 0;
                 const armSwing = visitor.walking ? Math.sin(visitor.walkPhase + Math.PI) * 0.22 : 0;
                 if (visitor.sitting) {
+                    // Seated directly on the floor: hips lowered, knees bent forward,
+                    // feet resting on the ground. No stool/chair geometry.
                     setStickLine(visitor.leftLeg, [
-                        new THREE.Vector3(-0.10, 0.72, 0),
-                        new THREE.Vector3(-0.22, 0.48, -0.10),
-                        new THREE.Vector3(-0.22, 0.34, -0.28)
+                        new THREE.Vector3(-0.08, 0.60, 0),
+                        new THREE.Vector3(-0.20, 0.30, -0.25),
+                        new THREE.Vector3(-0.20, 0.06, -0.36)
                     ]);
                     setStickLine(visitor.rightLeg, [
-                        new THREE.Vector3(0.10, 0.72, 0),
-                        new THREE.Vector3(0.22, 0.48, -0.10),
-                        new THREE.Vector3(0.22, 0.34, -0.28)
+                        new THREE.Vector3(0.08, 0.60, 0),
+                        new THREE.Vector3(0.20, 0.30, -0.25),
+                        new THREE.Vector3(0.20, 0.06, -0.36)
                     ]);
+                    visitor.head.position.y = 1.28;
+                    visitor.eyeMeshes.forEach(eye => { eye.position.y = 1.325; });
+                    visitor.mouth.position.y = 1.215;
+                    visitor.label.position.y = 1.72;
                 } else {
+                    visitor.head.position.y = 1.62;
+                    visitor.eyeMeshes.forEach(eye => { eye.position.y = 1.665; });
+                    visitor.mouth.position.y = 1.555;
+                    visitor.label.position.y = 2.05;
                     setStickLine(visitor.leftLeg, [
                         new THREE.Vector3(0, 0.72, 0),
                         new THREE.Vector3(-0.16 + swing, 0.36, 0),
@@ -1155,8 +1148,17 @@
                         new THREE.Vector3(0.16 - swing * 1.35, 0, 0)
                     ]);
                 }
+                if (visitor.sitting) {
+                    setStickLine(visitor.torso, [
+                        new THREE.Vector3(0, 1.12, 0), new THREE.Vector3(0, 0.60, 0)
+                    ]);
+                } else {
+                    setStickLine(visitor.torso, [
+                        new THREE.Vector3(0, 1.43, 0), new THREE.Vector3(0, 0.72, 0)
+                    ]);
+                }
                 if (visitor.screenSharing) {
-                    // Arms bend inward so both hands visibly support the tablet.
+                    // Arms bend inward only while this visitor is actively sharing.
                     setStickLine(visitor.leftArm, [
                         new THREE.Vector3(0, 1.40, 0),
                         new THREE.Vector3(-0.23, 1.39, -0.12),
@@ -1313,7 +1315,7 @@
             isAirborne = false;
             const button = document.getElementById('sitToggleBtn');
             if (button) {
-                button.textContent = isSitting ? '🧍 Stand up (C)' : '🪑 Sit (C)';
+                button.textContent = isSitting ? '🧍 Stand up (C)' : '↓ Sit (C)';
                 button.setAttribute('aria-pressed', String(isSitting));
             }
         }
