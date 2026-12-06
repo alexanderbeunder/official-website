@@ -432,8 +432,14 @@
                 }
                 // Shared-tab audio uses its own playback element so its distance
                 // limit can match voice chat without muting the visitor's microphone.
-                if (event.track && event.track.kind === 'audio' &&
-                    event.transceiver === peer.screenAudioTransceiver) {
+                const isSharedScreenAudio = event.track && event.track.kind === 'audio' &&
+                    peer.screenAudioTransceiver && event.transceiver && (
+                        event.transceiver === peer.screenAudioTransceiver ||
+                        (peer.screenAudioTransceiver.mid !== null &&
+                         event.transceiver.mid !== null &&
+                         event.transceiver.mid === peer.screenAudioTransceiver.mid)
+                    );
+                if (isSharedScreenAudio) {
                     if (!peer.screenAudioStream) peer.screenAudioStream = new MediaStream();
                     if (!peer.screenAudioStream.getTracks().some(track => track.id === event.track.id)) {
                         peer.screenAudioStream.addTrack(event.track);
@@ -822,11 +828,13 @@
                 const distance = Math.hypot(localPosition.x - visitor.group.position.x, localPosition.z - visitor.group.position.z);
                 const existing = voicePeers.has(peerId);
                 const peer = voicePeers.get(peerId);
-                // Voice connections are established at 50 m and retained until
-                // 60 m to avoid dropouts. Shared-tab audio follows that same range.
+                // Keep shared-tab audio on the same audible radius as voice chat.
+                // The peer connection may remain alive briefly beyond this radius,
+                // but the shared-screen audio must be completely inaudible there.
                 if (peer && peer.screenAudio) {
-                    peer.screenAudio.volume = distance <= VOICE_DISCONNECT_DISTANCE ? 1 : 0;
-                    peer.screenAudio.muted = distance > VOICE_DISCONNECT_DISTANCE;
+                    const canHear = distance <= VOICE_DISCONNECT_DISTANCE;
+                    peer.screenAudio.volume = canHear ? 1 : 0;
+                    peer.screenAudio.muted = !canHear;
                 }
 
                 if (distance <= VOICE_HEAR_DISTANCE) {
