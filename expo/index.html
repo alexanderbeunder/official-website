@@ -681,6 +681,20 @@
             }
         }
 
+        function changeScreenShareMode(mode) {
+            localScreenShareMode = mode === 'stand' ? 'stand' : 'tablet';
+            // The same selector remains active while sharing. Broadcast the new
+            // presentation mode immediately so every connected visitor switches
+            // the existing screen between handheld tablet and freestanding display.
+            if (!localScreenShareStream || !multiplayerChannel || !multiplayerReady) return;
+            for (const peerId of remoteVisitors.keys()) {
+                multiplayerChannel.send({
+                    type: 'broadcast', event: 'screen-share-state',
+                    payload: { from: visitorId, to: peerId, sharing: true, mode: localScreenShareMode }
+                });
+            }
+        }
+
         async function stopScreenShare() {
             const stream = localScreenShareStream;
             localScreenShareStream = null;
@@ -944,6 +958,12 @@
             if (button) button.addEventListener('click', toggleVoiceChat);
             const shareButton = document.getElementById('shareScreenBtn');
             if (shareButton) shareButton.addEventListener('click', toggleScreenShare);
+            const screenModePicker = document.getElementById('screenShareMode');
+            if (screenModePicker) {
+                screenModePicker.addEventListener('change', () => {
+                    changeScreenShareMode(screenModePicker.value);
+                });
+            }
             const sitButton = document.getElementById('sitToggleBtn');
             if (sitButton) {
                 sitButton.addEventListener('click', event => {
