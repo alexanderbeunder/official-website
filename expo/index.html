@@ -677,27 +677,40 @@
             visitor.screenMaterial.color.setRGB(1.18, 1.18, 1.18);
             visitor.screenMaterial.toneMapped = false;
             visitor.screenMaterial.needsUpdate = true;
-            // The explicit state message is authoritative, but also recover if it was
-            // missed or arrived before the avatar existed: a live, unmuted incoming
-            // video track means the visitor is actively sending a screen.
-            event.track.onunmute = () => setRemoteScreenVisible(peerId, true);
+            // Do not infer that a visitor is sharing merely because WebRTC has
+            // negotiated a video transceiver. Reserved/idle tracks can unmute too.
+            // The explicit screen-share-state message is the sole authority for
+            // showing or hiding the tablet/stand and selecting its presentation.
             event.track.onended = () => setRemoteScreenVisible(peerId, false);
-            if (event.track.readyState === 'live' && !event.track.muted) {
-                setRemoteScreenVisible(peerId, true);
+        }
+
+        async function sendScreenShareState(peerId, sharing, mode = localScreenShareMode) {
+            if (!multiplayerChannel || !multiplayerReady) return false;
+            const message = {
+                type: 'broadcast', event: 'screen-share-state',
+                payload: { from: visitorId, to: peerId, sharing: !!sharing, mode: mode === 'stand' ? 'stand' : 'tablet' }
+            };
+            // Acknowledge and retry the initial mode/state so the first frame does
+            // not appear in the default tablet layout when the sharer chose the stand.
+            for (let attempt = 0; attempt < 3; attempt++) {
+                try {
+                    const result = await multiplayerChannel.send(message);
+                    if (result === 'ok' || (result && result.status === 'ok')) return true;
+                } catch (error) {
+                    console.warn('Could not send screen-share state:', error, { peerId, attempt: attempt + 1 });
+                }
+                await new Promise(resolve => setTimeout(resolve, 180 * (attempt + 1)));
             }
+            console.warn('Screen-share state was not acknowledged:', { peerId, sharing, mode });
+            return false;
         }
 
         function changeScreenShareMode(mode) {
             localScreenShareMode = mode === 'stand' ? 'stand' : 'tablet';
-            // The same selector remains active while sharing. Broadcast the new
-            // presentation mode immediately so every connected visitor switches
-            // the existing screen between handheld tablet and freestanding display.
+            // The selector remains active while sharing; update every current viewer.
             if (!localScreenShareStream || !multiplayerChannel || !multiplayerReady) return;
             for (const peerId of remoteVisitors.keys()) {
-                multiplayerChannel.send({
-                    type: 'broadcast', event: 'screen-share-state',
-                    payload: { from: visitorId, to: peerId, sharing: true, mode: localScreenShareMode }
-                });
+                sendScreenShareState(peerId, true, localScreenShareMode);
             }
         }
 
@@ -716,12 +729,7 @@
                         console.warn('Could not detach shared-tab audio:', error);
                     }
                 }
-                if (multiplayerChannel && multiplayerReady) {
-                    multiplayerChannel.send({
-                        type: 'broadcast', event: 'screen-share-state',
-                        payload: { from: visitorId, to: peerId, sharing: false, mode: localScreenShareMode }
-                    });
-                }
+                await sendScreenShareState(peerId, false, localScreenShareMode);
             }
             const button = document.getElementById('shareScreenBtn');
             if (button) {
@@ -762,6 +770,9 @@
                 const sharedAudioTrack = stream.getAudioTracks()[0] || null;
                 for (const peerId of remoteVisitors.keys()) {
                     const peer = getPeerConnection(peerId);
+                    // Deliver the chosen layout first. A remote video track becoming
+                    // live must never force the default handheld layout over this choice.
+                    await sendScreenShareState(peerId, true, localScreenShareMode);
                     if (peer.videoSender) await peer.videoSender.replaceTrack(track);
                     if (peer.screenAudioSender) await peer.screenAudioSender.replaceTrack(sharedAudioTrack);
                 }
@@ -772,14 +783,6 @@
                 if (button) {
                     button.textContent = '■ Stop sharing';
                     button.setAttribute('aria-pressed', 'true');
-                }
-                for (const peerId of remoteVisitors.keys()) {
-                    if (multiplayerChannel && multiplayerReady) {
-                        multiplayerChannel.send({
-                            type: 'broadcast', event: 'screen-share-state',
-                            payload: { from: visitorId, to: peerId, sharing: true, mode: localScreenShareMode }
-                        });
-                    }
                 }
                 setVoiceStatus(sharedAudioTrack ? 'Sharing screen + tab audio' : 'Sharing screen (no tab audio from this source)');
             } catch (error) {
@@ -877,10 +880,16 @@
                     localMicrophoneStream.getTracks().forEach(track => track.stop());
                     localMicrophoneStream = null;
                 }
-                for (const [peerId, peer] of voicePeers.entries()) {
-                    peer.pc.getSenders().forEach(sender => {
-                        if (sender.track) sender.replaceTrack(null).catch(() => {});
-                    });
+                // Muting the microphone must only detach the microphone sender.
+                // Clearing every sender here also removed the screenshare video and
+                // shared-tab audio tracks, and could make the remote display state
+                // appear to depend on whether the microphone was enabled.
+                for (const peer of voicePeers.values()) {
+                    if (peer.audioSender) {
+                        try { await peer.audioSender.replaceTrack(null); } catch (error) {
+                            console.warn('Could not detach microphone track:', error);
+                        }
+                    }
                 }
                 button.textContent = '🎙 Enable microphone';
                 button.setAttribute('aria-pressed', 'false');
