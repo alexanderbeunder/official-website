@@ -361,12 +361,21 @@
                 pendingCandidates: [],
                 disconnectTimer: null,
                 signalQueue: Promise.resolve(),
-                makingOffer: false
+                audioSender: null
             };
             voicePeers.set(peerId, peer);
 
+            // Always negotiate an audio media section, even if this visitor enables
+            // their microphone after the peer connection has already been created.
+            // Without this, late addTrack() calls depend on a second renegotiation,
+            // which can fail during simultaneous mobile/desktop offers.
+            const audioTransceiver = pc.addTransceiver('audio', { direction: 'sendrecv' });
+            peer.audioSender = audioTransceiver.sender;
             if (localMicrophoneStream) {
-                localMicrophoneStream.getAudioTracks().forEach(track => pc.addTrack(track, localMicrophoneStream));
+                const initialTrack = localMicrophoneStream.getAudioTracks()[0];
+                if (initialTrack) peer.audioSender.replaceTrack(initialTrack).catch(error => {
+                    console.warn('Could not attach initial microphone track:', error);
+                });
             }
 
             pc.onicecandidate = event => {
@@ -646,12 +655,20 @@
                 button.textContent = '🔇 Mute microphone';
                 button.setAttribute('aria-pressed', 'true');
 
-                // Add the newly enabled microphone to existing nearby connections.
+                // Attach the microphone to the audio transceiver that was included
+                // in the initial offer/answer. This avoids a fragile second
+                // renegotiation when the mic is enabled after connecting.
+                const audioTrack = localMicrophoneStream.getAudioTracks()[0];
+                if (!audioTrack) throw new Error('No audio track was created by the microphone');
                 for (const [peerId, peer] of voicePeers.entries()) {
-                    const audioTrack = localMicrophoneStream.getAudioTracks()[0];
-                    const sender = peer.pc.getSenders().find(item => !item.track || item.track.kind === 'audio');
-                    if (sender) await sender.replaceTrack(audioTrack);
-                    else peer.pc.addTrack(audioTrack, localMicrophoneStream);
+                    if (peer.audioSender) {
+                        await peer.audioSender.replaceTrack(audioTrack);
+                    } else {
+                        // Compatibility fallback for a peer created by an older code path.
+                        const sender = peer.pc.getSenders().find(item => item.track?.kind === 'audio' || !item.track);
+                        if (sender) await sender.replaceTrack(audioTrack);
+                        else peer.pc.addTrack(audioTrack, localMicrophoneStream);
+                    }
                 }
                 updateProximityVoice();
             } catch (error) {
