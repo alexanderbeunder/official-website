@@ -924,10 +924,10 @@
             const rightArm = makeStickLine(group, color, [
                 new THREE.Vector3(0, 1.28, 0), new THREE.Vector3(0.28, 0.82, 0)
             ]);
-            // Handheld tablet held against the avatar's abdomen. The screen faces
+            // Handheld tablet held high, just below the avatar's face. The screen faces
             // local -Z, the same direction as the avatar's face.
             const tabletGroup = new THREE.Group();
-            tabletGroup.position.set(0, 0.96, -0.245);
+            tabletGroup.position.set(0, 1.28, -0.245);
             const tabletFrame = new THREE.Mesh(
                 new THREE.BoxGeometry(0.66, 0.43, 0.045),
                 new THREE.MeshBasicMaterial({ color: 0x17191d })
@@ -949,8 +949,8 @@
             const handMaterial = new THREE.MeshBasicMaterial({ color });
             const leftHand = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 6), handMaterial);
             const rightHand = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 6), handMaterial);
-            leftHand.position.set(-0.31, 0.91, -0.30);
-            rightHand.position.set(0.31, 0.91, -0.30);
+            leftHand.position.set(-0.31, 1.27, -0.30);
+            rightHand.position.set(0.31, 1.27, -0.30);
             group.add(leftHand, rightHand);
 
             const leftLeg = makeStickLine(group, color, [
@@ -1078,14 +1078,14 @@
                 if (visitor.screenSharing) {
                     // Arms bend inward so both hands visibly support the tablet.
                     setStickLine(visitor.leftArm, [
-                        new THREE.Vector3(0, 1.28, 0),
-                        new THREE.Vector3(-0.23, 1.08, -0.12),
-                        new THREE.Vector3(-0.31, 0.91, -0.30)
+                        new THREE.Vector3(0, 1.40, 0),
+                        new THREE.Vector3(-0.23, 1.39, -0.12),
+                        new THREE.Vector3(-0.31, 1.27, -0.30)
                     ]);
                     setStickLine(visitor.rightArm, [
-                        new THREE.Vector3(0, 1.28, 0),
-                        new THREE.Vector3(0.23, 1.08, -0.12),
-                        new THREE.Vector3(0.31, 0.91, -0.30)
+                        new THREE.Vector3(0, 1.40, 0),
+                        new THREE.Vector3(0.23, 1.39, -0.12),
+                        new THREE.Vector3(0.31, 1.27, -0.30)
                     ]);
                 } else {
                     setStickLine(visitor.leftArm, [
