@@ -606,6 +606,11 @@
             const texture = new THREE.VideoTexture(video);
             texture.minFilter = THREE.LinearFilter;
             texture.magFilter = THREE.LinearFilter;
+            // WebRTC screen-share video should read left-to-right on the tablet.
+            // Flip the texture horizontally to correct the mirrored display.
+            texture.wrapS = THREE.RepeatWrapping;
+            texture.repeat.x = -1;
+            texture.offset.x = 1;
             if ('encoding' in texture) texture.encoding = THREE.sRGBEncoding;
             visitor.screenTexture = texture;
             visitor.screenMaterial.map = texture;
