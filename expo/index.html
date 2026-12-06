@@ -90,13 +90,15 @@
         #voiceToggle[aria-pressed="true"] { background: #287b58; }
         #shareScreenBtn { background: rgba(25, 25, 25, .88); color: #fff; border: 1px solid rgba(255,255,255,.25); border-radius: 6px; padding: 9px 12px; cursor: pointer; font: 13px monospace; }
         #shareScreenBtn[aria-pressed="true"] { background: #8a3d32; }
+        #sitToggleBtn { background: rgba(25,25,25,.88); color:#fff; border:1px solid rgba(255,255,255,.25); border-radius:6px; padding:9px 12px; cursor:pointer; font:13px monospace; white-space:nowrap; }
+        #sitToggleBtn[aria-pressed="true"] { background:#287b58; }
         #voiceStatus { font-size: 11px; line-height: 1.3; }
         @media (max-width: 600px) {
             #voiceChatPanel {
                 top: 12px; left: 12px; right: 12px;
                 max-width: none; gap: 7px; padding: 6px 8px;
             }
-            #voiceToggle { font-size: 12px; padding: 7px 8px; }
+            #voiceToggle, #shareScreenBtn, #sitToggleBtn { font-size: 11px; padding: 7px 8px; }
             #voiceStatus { font-size: 10px; }
         }
 
@@ -170,6 +172,7 @@
     <div id="voiceChatPanel">
         <button id="voiceToggle" type="button" aria-pressed="false">🎙 Enable microphone</button>
         <button id="shareScreenBtn" type="button" aria-pressed="false">▣ Share tab</button>
+        <button id="sitToggleBtn" type="button" aria-pressed="false" title="Sit on your folding stool (C)">🪑 Sit (C)</button>
         <span id="voiceStatus" aria-live="polite">Voice chat off</span>
     </div>
     <div id="videoControls">
@@ -177,7 +180,7 @@
         <button id="muteVideosBtn" type="button" aria-label="Mute video" title="Mute video">M</button>
     </div>
     <div id="galleryVideoPrompt" style="display:none; position:fixed; left:50%; bottom:24px; transform:translateX(-50%); z-index:1100; padding:8px 12px; color:white; background:rgba(0,0,0,.72); border-radius:4px; font:14px monospace; text-align:center; pointer-events:none;"></div>
-    <div id="instructions"> <span class="black-box">Click to enter</span><br /><br />Controls: WASD & mouse · ↑ / ↓ = up / down</div>
+    <div id="instructions"> <span class="black-box">Click to enter</span><br /><br />Controls: WASD & mouse · C = sit / stand · ↑ / ↓ = up / down</div>
     <div id="joystick-container"></div>
     <div class="mobile-controls-up"><button id="moveUp" type="button">▲</button></div>
     <div class="mobile-controls-down"><button id="moveDown" type="button">▼</button></div>
@@ -215,6 +218,9 @@
         const voicePeers = new Map();
         let localMicrophoneStream = null;
         let localScreenShareStream = null;
+        let isSitting = false;
+        const STANDING_EYE_OFFSET = 10.0;
+        const SITTING_EYE_OFFSET = 7.9;
         let voiceAudioContext = null;
         let footstepAudioContext = null;
         let nextLocalFootstepAt = 0;
@@ -367,6 +373,8 @@
                 signalQueue: Promise.resolve(),
                 audioSender: null,
                 videoSender: null,
+                screenAudioSender: null,
+                remoteAudioStream: null,
                 remoteVideoTrack: null
             };
             voicePeers.set(peerId, peer);
@@ -381,10 +389,16 @@
             // not require a fragile renegotiation after the voice connection exists.
             const videoTransceiver = pc.addTransceiver('video', { direction: 'sendrecv' });
             peer.videoSender = videoTransceiver.sender;
+            // A separate audio sender carries tab/system audio without replacing the mic.
+            const screenAudioTransceiver = pc.addTransceiver('audio', { direction: 'sendrecv' });
+            peer.screenAudioSender = screenAudioTransceiver.sender;
             if (localScreenShareStream) {
                 const initialVideoTrack = localScreenShareStream.getVideoTracks()[0];
                 if (initialVideoTrack) peer.videoSender.replaceTrack(initialVideoTrack).catch(error =>
                     console.warn('Could not attach initial screenshare track:', error));
+                const initialShareAudio = localScreenShareStream.getAudioTracks()[0];
+                if (initialShareAudio) peer.screenAudioSender.replaceTrack(initialShareAudio).catch(error =>
+                    console.warn('Could not attach initial tab audio:', error));
             }
             if (localMicrophoneStream) {
                 const initialTrack = localMicrophoneStream.getAudioTracks()[0];
@@ -412,11 +426,13 @@
                     document.body.appendChild(audio);
                     peer.audio = audio;
                 }
-                const stream = event.streams && event.streams[0]
-                    ? event.streams[0]
-                    : new MediaStream([event.track]);
-                peer.remoteStream = stream;
-                audio.srcObject = stream;
+                // Combine microphone audio and shared-tab audio into one playback stream.
+                if (!peer.remoteAudioStream) peer.remoteAudioStream = new MediaStream();
+                if (!peer.remoteAudioStream.getTracks().some(track => track.id === event.track.id)) {
+                    peer.remoteAudioStream.addTrack(event.track);
+                }
+                peer.remoteStream = peer.remoteAudioStream;
+                audio.srcObject = peer.remoteAudioStream;
                 audio.muted = false;
                 audio.volume = 1;
                 setupIncomingVoiceAnalyser(peer);
@@ -558,6 +574,8 @@
             if (!visitor) return;
             visitor.screenSharing = !!visible;
             if (visitor.tabletGroup) visitor.tabletGroup.visible = !!visible;
+            if (visitor.leftHand) visitor.leftHand.visible = !!visible;
+            if (visitor.rightHand) visitor.rightHand.visible = !!visible;
         }
 
         function attachRemoteScreen(peerId, event) {
@@ -600,6 +618,11 @@
                         console.warn('Could not detach screenshare track:', error);
                     }
                 }
+                if (peer.screenAudioSender) {
+                    try { await peer.screenAudioSender.replaceTrack(null); } catch (error) {
+                        console.warn('Could not detach shared-tab audio:', error);
+                    }
+                }
                 if (multiplayerChannel && multiplayerReady) {
                     multiplayerChannel.send({
                         type: 'broadcast', event: 'screen-share-state',
@@ -628,7 +651,9 @@
                 // The browser's own picker lets the visitor choose a tab, window or screen.
                 const stream = await navigator.mediaDevices.getDisplayMedia({
                     video: { frameRate: { ideal: 15, max: 30 } },
-                    audio: false
+                    // Chrome offers tab audio when the selected source supports it.
+                    // Window/full-screen and mobile browsers may not provide an audio track.
+                    audio: true
                 });
                 const track = stream.getVideoTracks()[0];
                 if (!track) throw new Error('No screen video track was selected');
@@ -639,9 +664,14 @@
 
                 // Establish a peer link to every currently present visitor, even when
                 // voice chat is disabled. The same WebRTC connection carries audio/video.
+                const sharedAudioTrack = stream.getAudioTracks()[0] || null;
                 for (const peerId of remoteVisitors.keys()) {
                     const peer = getPeerConnection(peerId);
                     if (peer.videoSender) await peer.videoSender.replaceTrack(track);
+                    if (peer.screenAudioSender) await peer.screenAudioSender.replaceTrack(sharedAudioTrack);
+                }
+                if (!sharedAudioTrack) {
+                    setVoiceStatus('Screen sharing · this source does not provide tab audio');
                 }
                 const button = document.getElementById('shareScreenBtn');
                 if (button) {
@@ -656,7 +686,7 @@
                         });
                     }
                 }
-                setVoiceStatus('Sharing screen with other visitors');
+                setVoiceStatus(sharedAudioTrack ? 'Sharing screen + tab audio' : 'Sharing screen (no tab audio from this source)');
             } catch (error) {
                 console.warn('Could not start screen sharing:', error);
                 setVoiceStatus(error.name === 'NotAllowedError'
@@ -951,7 +981,38 @@
             const rightHand = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 6), handMaterial);
             leftHand.position.set(-0.31, 1.27, -0.30);
             rightHand.position.set(0.31, 1.27, -0.30);
+            leftHand.visible = false;
+            rightHand.visible = false;
             group.add(leftHand, rightHand);
+
+            // A compact folding stool is always carried on the avatar's back.
+            const stoolPack = new THREE.Group();
+            const packMaterial = new THREE.MeshBasicMaterial({ color: 0x30343a });
+            const metalMaterial = new THREE.MeshBasicMaterial({ color: 0x9aa1a9 });
+            const foldedSeat = new THREE.Mesh(new THREE.BoxGeometry(0.30, 0.42, 0.075), packMaterial);
+            foldedSeat.position.set(0, 0.92, 0.145);
+            stoolPack.add(foldedSeat);
+            const foldedLegA = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.48, 0.035), metalMaterial);
+            foldedLegA.position.set(-0.10, 0.92, 0.20);
+            const foldedLegB = foldedLegA.clone();
+            foldedLegB.position.x = 0.10;
+            stoolPack.add(foldedLegA, foldedLegB);
+            // Deployed seat and short legs are shown only while sitting.
+            const deployedSeat = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.055, 0.42), packMaterial);
+            deployedSeat.position.set(0, 0.43, 0.02);
+            stoolPack.add(deployedSeat);
+            const deployedLegs = [];
+            [-0.18, 0.18].forEach(x => [-0.14, 0.14].forEach(z => {
+                const leg = new THREE.Mesh(new THREE.BoxGeometry(0.025, 0.38, 0.025), metalMaterial);
+                leg.position.set(x, 0.22, z);
+                stoolPack.add(leg);
+                deployedLegs.push(leg);
+            }));
+            const foldedParts = [foldedSeat, foldedLegA, foldedLegB];
+            foldedParts.forEach(part => part.visible = true);
+            deployedSeat.visible = false;
+            deployedLegs.forEach(part => part.visible = false);
+            group.add(stoolPack);
 
             const leftLeg = makeStickLine(group, color, [
                 new THREE.Vector3(0, 0.72, 0), new THREE.Vector3(-0.16, 0, 0)
@@ -971,7 +1032,7 @@
                 group, label, name: name || 'Visitor',
                 torso, leftArm, rightArm, leftLeg, rightLeg, mouth,
                 tabletGroup, screenMaterial, screenVideo: null, screenTexture: null,
-                screenSharing: false,
+                leftHand, rightHand, stoolPack, foldedParts, deployedSeat, deployedLegs, screenSharing: false, sitting: false,
                 audioLevel: 0,
                 isMobile: false,
                 nextFootstepAt: 0,
@@ -987,6 +1048,12 @@
                 !Number.isFinite(payload.x) || !Number.isFinite(payload.z)) return;
             const visitor = createRemoteVisitor(payload.id, payload.name);
             visitor.isMobile = payload.isMobile === true;
+            visitor.sitting = payload.sitting === true;
+            if (visitor.stoolPack) {
+                visitor.foldedParts.forEach(part => part.visible = !visitor.sitting);
+                visitor.deployedSeat.visible = visitor.sitting;
+                visitor.deployedLegs.forEach(part => part.visible = visitor.sitting);
+            }
             const oldX = visitor.group.position.x;
             const oldZ = visitor.group.position.z;
             visitor.group.position.x = payload.x;
@@ -1065,16 +1132,29 @@
 
                 const swing = visitor.walking ? Math.sin(visitor.walkPhase) * 0.28 : 0;
                 const armSwing = visitor.walking ? Math.sin(visitor.walkPhase + Math.PI) * 0.22 : 0;
-                setStickLine(visitor.leftLeg, [
-                    new THREE.Vector3(0, 0.72, 0),
-                    new THREE.Vector3(-0.16 + swing, 0.36, 0),
-                    new THREE.Vector3(-0.16 + swing * 1.35, 0, 0)
-                ]);
-                setStickLine(visitor.rightLeg, [
-                    new THREE.Vector3(0, 0.72, 0),
-                    new THREE.Vector3(0.16 - swing, 0.36, 0),
-                    new THREE.Vector3(0.16 - swing * 1.35, 0, 0)
-                ]);
+                if (visitor.sitting) {
+                    setStickLine(visitor.leftLeg, [
+                        new THREE.Vector3(-0.10, 0.72, 0),
+                        new THREE.Vector3(-0.22, 0.48, -0.10),
+                        new THREE.Vector3(-0.22, 0.34, -0.28)
+                    ]);
+                    setStickLine(visitor.rightLeg, [
+                        new THREE.Vector3(0.10, 0.72, 0),
+                        new THREE.Vector3(0.22, 0.48, -0.10),
+                        new THREE.Vector3(0.22, 0.34, -0.28)
+                    ]);
+                } else {
+                    setStickLine(visitor.leftLeg, [
+                        new THREE.Vector3(0, 0.72, 0),
+                        new THREE.Vector3(-0.16 + swing, 0.36, 0),
+                        new THREE.Vector3(-0.16 + swing * 1.35, 0, 0)
+                    ]);
+                    setStickLine(visitor.rightLeg, [
+                        new THREE.Vector3(0, 0.72, 0),
+                        new THREE.Vector3(0.16 - swing, 0.36, 0),
+                        new THREE.Vector3(0.16 - swing * 1.35, 0, 0)
+                    ]);
+                }
                 if (visitor.screenSharing) {
                     // Arms bend inward so both hands visibly support the tablet.
                     setStickLine(visitor.leftArm, [
@@ -1086,6 +1166,17 @@
                         new THREE.Vector3(0, 1.40, 0),
                         new THREE.Vector3(0.23, 1.39, -0.12),
                         new THREE.Vector3(0.31, 1.27, -0.30)
+                    ]);
+                } else if (visitor.sitting) {
+                    setStickLine(visitor.leftArm, [
+                        new THREE.Vector3(0, 1.22, 0),
+                        new THREE.Vector3(-0.24, 1.02, -0.04),
+                        new THREE.Vector3(-0.28, 0.78, -0.12)
+                    ]);
+                    setStickLine(visitor.rightArm, [
+                        new THREE.Vector3(0, 1.22, 0),
+                        new THREE.Vector3(0.24, 1.02, -0.04),
+                        new THREE.Vector3(0.28, 0.78, -0.12)
                     ]);
                 } else {
                     setStickLine(visitor.leftArm, [
@@ -1209,8 +1300,22 @@
                     camera.getWorldDirection(forward);
                     return Math.atan2(-forward.x, -forward.z);
                 })(),
+                sitting: isSitting,
                 isMobile: window.matchMedia('(pointer: coarse)').matches || /Android|iPhone|iPad|iPod|Mobi/i.test(navigator.userAgent)
             };
+        }
+
+        function toggleSitting() {
+            isSitting = !isSitting;
+            const player = controls ? controls.getObject() : camera;
+            const ground = getCotopaxiGroundHeight(player.position.x, player.position.z);
+            player.position.y = ground + (isSitting ? SITTING_EYE_OFFSET : STANDING_EYE_OFFSET);
+            isAirborne = false;
+            const button = document.getElementById('sitToggleBtn');
+            if (button) {
+                button.textContent = isSitting ? '🧍 Stand up (C)' : '🪑 Sit (C)';
+                button.setAttribute('aria-pressed', String(isSitting));
+            }
         }
 
         function setupMultiplayer() {
@@ -1241,7 +1346,7 @@
                             y: Number.isFinite(data.y) ? data.y : 2.5,
                             z: Number.isFinite(data.z) ? data.z : 0,
                             rotation: Number.isFinite(data.rotation) ? data.rotation : 0,
-                            isMobile: data.isMobile === true
+                            isMobile: data.isMobile === true, sitting: data.sitting === true
                         });
                     });
                     for (const id of remoteVisitors.keys()) {
@@ -1251,7 +1356,7 @@
                 .on('presence', { event: 'join' }, ({ key, newPresences }) => {
                     if (key === visitorId) return;
                     (newPresences || []).forEach(data => updateRemoteVisitor({
-                        id: key, name: data.name, x: data.x, y: data.y, z: data.z, rotation: data.rotation, isMobile: data.isMobile === true
+                        id: key, name: data.name, x: data.x, y: data.y, z: data.z, rotation: data.rotation, isMobile: data.isMobile === true, sitting: data.sitting === true
                     }));
                 })
                 .on('presence', { event: 'leave' }, ({ key }) => removeRemoteVisitor(key))
@@ -1271,6 +1376,7 @@
                             z: currentVisitorPosition().z,
                             rotation: currentVisitorPosition().rotation,
                             isMobile: currentVisitorPosition().isMobile,
+                            sitting: currentVisitorPosition().sitting,
                             joinedAt: new Date().toISOString()
                         });
                     }
@@ -2276,6 +2382,7 @@ const audioUpdateInterval = setInterval(updateAudio, 100);
                     case 'KeyS': moveBackward = true; break;
                     case 'KeyA': moveLeft = true; break;
                     case 'KeyD': moveRight = true; break;
+                    case 'KeyC': if (!event.repeat) toggleSitting(); break;
                     case 'ArrowUp': if (!isMobile) { moveUp = true; event.preventDefault(); } break;
                     case 'ArrowDown': if (!isMobile) { moveDown = true; event.preventDefault(); } break;
                 }
@@ -2319,7 +2426,7 @@ const audioUpdateInterval = setInterval(updateAudio, 100);
                 controls.moveForward(velocity.z);
                 controls.getObject().position.y += (Number(moveUp) - Number(moveDown)) * speed;
                 // Keep the camera at or above the standing eye height when the avatar's feet touch the floor.
-                controls.getObject().position.y = Math.max(2.5, controls.getObject().position.y);
+                controls.getObject().position.y = Math.max(getCotopaxiGroundHeight(controls.getObject().position.x, controls.getObject().position.z) + (isSitting ? SITTING_EYE_OFFSET : STANDING_EYE_OFFSET), controls.getObject().position.y);
             } else if (isMobile) {
                 // Same joystick direction math as the other 3D room.
                 const angle = camera.rotation.y;
@@ -2334,7 +2441,7 @@ const audioUpdateInterval = setInterval(updateAudio, 100);
 
                 camera.position.y += (Number(moveUp) - Number(moveDown)) * mobileMoveSpeed;
                 // Same floor/standing-height limit as desktop.
-                camera.position.y = Math.max(2.5, camera.position.y);
+                camera.position.y = Math.max(getCotopaxiGroundHeight(camera.position.x, camera.position.z) + (isSitting ? SITTING_EYE_OFFSET : STANDING_EYE_OFFSET), camera.position.y);
             }
 
             // Manual vertical controls put the player in flight mode.
@@ -2342,8 +2449,8 @@ const audioUpdateInterval = setInterval(updateAudio, 100);
             // the volcano's changing slope at the normal, more responsive rate.
             if (moveUp || moveDown) isAirborne = true;
             if (!moveUp && !moveDown) {
-                const groundEyeHeight = Math.max(2.5,
-                    getCotopaxiGroundHeight(localPlayer.x, localPlayer.z) + 2.5);
+                const groundEyeHeight = getCotopaxiGroundHeight(localPlayer.x, localPlayer.z) +
+                    (isSitting ? SITTING_EYE_OFFSET : STANDING_EYE_OFFSET);
                 const heightDifference = localPlayer.y - groundEyeHeight;
                 const followSpeed = isAirborne ? FLIGHT_DESCENT_SPEED : TERRAIN_FOLLOW_SPEED;
                 localPlayer.y += (groundEyeHeight - localPlayer.y) * Math.min(1, deltaSeconds * followSpeed);
