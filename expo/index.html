@@ -88,6 +88,8 @@
             font-size: 13px; white-space: nowrap;
         }
         #voiceToggle[aria-pressed="true"] { background: #287b58; }
+        #shareScreenBtn { background: rgba(25, 25, 25, .88); color: #fff; border: 1px solid rgba(255,255,255,.25); border-radius: 6px; padding: 9px 12px; cursor: pointer; font: 13px monospace; }
+        #shareScreenBtn[aria-pressed="true"] { background: #8a3d32; }
         #voiceStatus { font-size: 11px; line-height: 1.3; }
         @media (max-width: 600px) {
             #voiceChatPanel {
@@ -167,6 +169,7 @@
     <button id="fullscreenBtn" type="button">🔲 Fullscreen</button>
     <div id="voiceChatPanel">
         <button id="voiceToggle" type="button" aria-pressed="false">🎙 Enable microphone</button>
+        <button id="shareScreenBtn" type="button" aria-pressed="false">▣ Share tab</button>
         <span id="voiceStatus" aria-live="polite">Voice chat off</span>
     </div>
     <div id="videoControls">
@@ -211,6 +214,7 @@
         const VOICE_DISCONNECT_DISTANCE = 60;
         const voicePeers = new Map();
         let localMicrophoneStream = null;
+        let localScreenShareStream = null;
         let voiceAudioContext = null;
         let footstepAudioContext = null;
         let nextLocalFootstepAt = 0;
@@ -361,7 +365,9 @@
                 pendingCandidates: [],
                 disconnectTimer: null,
                 signalQueue: Promise.resolve(),
-                audioSender: null
+                audioSender: null,
+                videoSender: null,
+                remoteVideoTrack: null
             };
             voicePeers.set(peerId, peer);
 
@@ -371,6 +377,15 @@
             // which can fail during simultaneous mobile/desktop offers.
             const audioTransceiver = pc.addTransceiver('audio', { direction: 'sendrecv' });
             peer.audioSender = audioTransceiver.sender;
+            // Reserve a video media section up front so starting a screenshare does
+            // not require a fragile renegotiation after the voice connection exists.
+            const videoTransceiver = pc.addTransceiver('video', { direction: 'sendrecv' });
+            peer.videoSender = videoTransceiver.sender;
+            if (localScreenShareStream) {
+                const initialVideoTrack = localScreenShareStream.getVideoTracks()[0];
+                if (initialVideoTrack) peer.videoSender.replaceTrack(initialVideoTrack).catch(error =>
+                    console.warn('Could not attach initial screenshare track:', error));
+            }
             if (localMicrophoneStream) {
                 const initialTrack = localMicrophoneStream.getAudioTracks()[0];
                 if (initialTrack) peer.audioSender.replaceTrack(initialTrack).catch(error => {
@@ -383,6 +398,10 @@
             };
 
             pc.ontrack = event => {
+                if (event.track && event.track.kind === 'video') {
+                    attachRemoteScreen(peerId, event);
+                    return;
+                }
                 let audio = peer.audio;
                 if (!audio) {
                     audio = document.createElement('audio');
@@ -534,6 +553,117 @@
             }
         }
 
+        function setRemoteScreenVisible(peerId, visible) {
+            const visitor = remoteVisitors.get(peerId);
+            if (!visitor) return;
+            visitor.screenSharing = !!visible;
+            if (visitor.tabletGroup) visitor.tabletGroup.visible = !!visible;
+        }
+
+        function attachRemoteScreen(peerId, event) {
+            const visitor = remoteVisitors.get(peerId);
+            if (!visitor || !event.track) return;
+            const stream = event.streams && event.streams[0]
+                ? event.streams[0]
+                : new MediaStream([event.track]);
+            if (visitor.screenVideo) {
+                visitor.screenVideo.pause();
+                visitor.screenVideo.srcObject = null;
+            }
+            const video = document.createElement('video');
+            video.autoplay = true;
+            video.playsInline = true;
+            video.muted = true;
+            video.srcObject = stream;
+            video.addEventListener('loadedmetadata', () => video.play().catch(() => {}), { once: true });
+            visitor.screenVideo = video;
+            if (visitor.screenTexture) visitor.screenTexture.dispose();
+            const texture = new THREE.VideoTexture(video);
+            texture.minFilter = THREE.LinearFilter;
+            texture.magFilter = THREE.LinearFilter;
+            if ('encoding' in texture) texture.encoding = THREE.sRGBEncoding;
+            visitor.screenTexture = texture;
+            visitor.screenMaterial.map = texture;
+            visitor.screenMaterial.color.set(0xffffff);
+            visitor.screenMaterial.needsUpdate = true;
+            setRemoteScreenVisible(peerId, true);
+            event.track.onended = () => setRemoteScreenVisible(peerId, false);
+        }
+
+        async function stopScreenShare() {
+            const stream = localScreenShareStream;
+            localScreenShareStream = null;
+            if (stream) stream.getTracks().forEach(track => track.stop());
+            for (const [peerId, peer] of voicePeers.entries()) {
+                if (peer.videoSender) {
+                    try { await peer.videoSender.replaceTrack(null); } catch (error) {
+                        console.warn('Could not detach screenshare track:', error);
+                    }
+                }
+                if (multiplayerChannel && multiplayerReady) {
+                    multiplayerChannel.send({
+                        type: 'broadcast', event: 'screen-share-state',
+                        payload: { from: visitorId, to: peerId, sharing: false }
+                    });
+                }
+            }
+            const button = document.getElementById('shareScreenBtn');
+            if (button) {
+                button.textContent = '▣ Share tab';
+                button.setAttribute('aria-pressed', 'false');
+            }
+            setVoiceStatus(voiceEnabled ? 'Microphone on' : 'Microphone off');
+        }
+
+        async function toggleScreenShare() {
+            if (localScreenShareStream) {
+                await stopScreenShare();
+                return;
+            }
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+                setVoiceStatus('Screen sharing is not supported in this browser');
+                return;
+            }
+            try {
+                // The browser's own picker lets the visitor choose a tab, window or screen.
+                const stream = await navigator.mediaDevices.getDisplayMedia({
+                    video: { frameRate: { ideal: 15, max: 30 } },
+                    audio: false
+                });
+                const track = stream.getVideoTracks()[0];
+                if (!track) throw new Error('No screen video track was selected');
+                localScreenShareStream = stream;
+                track.addEventListener('ended', () => {
+                    if (localScreenShareStream === stream) stopScreenShare();
+                });
+
+                // Establish a peer link to every currently present visitor, even when
+                // voice chat is disabled. The same WebRTC connection carries audio/video.
+                for (const peerId of remoteVisitors.keys()) {
+                    const peer = getPeerConnection(peerId);
+                    if (peer.videoSender) await peer.videoSender.replaceTrack(track);
+                }
+                const button = document.getElementById('shareScreenBtn');
+                if (button) {
+                    button.textContent = '■ Stop sharing';
+                    button.setAttribute('aria-pressed', 'true');
+                }
+                for (const peerId of remoteVisitors.keys()) {
+                    if (multiplayerChannel && multiplayerReady) {
+                        multiplayerChannel.send({
+                            type: 'broadcast', event: 'screen-share-state',
+                            payload: { from: visitorId, to: peerId, sharing: true }
+                        });
+                    }
+                }
+                setVoiceStatus('Sharing screen with other visitors');
+            } catch (error) {
+                console.warn('Could not start screen sharing:', error);
+                setVoiceStatus(error.name === 'NotAllowedError'
+                    ? 'Screen sharing cancelled' : 'Could not start screen sharing');
+            }
+        }
+
         function closeVoicePeer(peerId) {
             const peer = voicePeers.get(peerId);
             if (!peer) return;
@@ -570,8 +700,9 @@
 
                 if (distance <= VOICE_HEAR_DISTANCE) {
                     nearbyCount++;
-                    if (voiceEnabled && !existing) getPeerConnection(peerId);
-                } else if (distance > VOICE_DISCONNECT_DISTANCE && existing) {
+                    if ((voiceEnabled || localScreenShareStream) && !existing) getPeerConnection(peerId);
+                } else if (distance > VOICE_DISCONNECT_DISTANCE && existing &&
+                    !localScreenShareStream && !visitor.screenSharing) {
                     closeVoicePeer(peerId);
                 }
             }
@@ -694,11 +825,14 @@
             document.addEventListener('touchstart', unlockIncomingAudio, { passive: true });
             const button = document.getElementById('voiceToggle');
             if (button) button.addEventListener('click', toggleVoiceChat);
+            const shareButton = document.getElementById('shareScreenBtn');
+            if (shareButton) shareButton.addEventListener('click', toggleScreenShare);
             setVoiceStatus('Microphone off · enable to talk');
             setInterval(updateProximityVoice, 300);
             window.addEventListener('beforeunload', () => {
                 for (const peerId of voicePeers.keys()) closeVoicePeer(peerId);
                 if (localMicrophoneStream) localMicrophoneStream.getTracks().forEach(track => track.stop());
+                if (localScreenShareStream) localScreenShareStream.getTracks().forEach(track => track.stop());
             });
         }
 
@@ -790,6 +924,35 @@
             const rightArm = makeStickLine(group, color, [
                 new THREE.Vector3(0, 1.28, 0), new THREE.Vector3(0.28, 0.82, 0)
             ]);
+            // Handheld tablet held against the avatar's abdomen. The screen faces
+            // local -Z, the same direction as the avatar's face.
+            const tabletGroup = new THREE.Group();
+            tabletGroup.position.set(0, 0.96, -0.245);
+            const tabletFrame = new THREE.Mesh(
+                new THREE.BoxGeometry(0.66, 0.43, 0.045),
+                new THREE.MeshBasicMaterial({ color: 0x17191d })
+            );
+            tabletGroup.add(tabletFrame);
+            const screenMaterial = new THREE.MeshBasicMaterial({ color: 0x080a0d, side: THREE.DoubleSide });
+            const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.605, 0.355), screenMaterial);
+            screen.position.set(0, 0, -0.024);
+            tabletGroup.add(screen);
+            const cameraDot = new THREE.Mesh(
+                new THREE.SphereGeometry(0.009, 6, 5),
+                new THREE.MeshBasicMaterial({ color: 0x555b65 })
+            );
+            cameraDot.position.set(0, 0.195, -0.025);
+            tabletGroup.add(cameraDot);
+            tabletGroup.visible = false;
+            group.add(tabletGroup);
+
+            const handMaterial = new THREE.MeshBasicMaterial({ color });
+            const leftHand = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 6), handMaterial);
+            const rightHand = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 6), handMaterial);
+            leftHand.position.set(-0.31, 0.91, -0.30);
+            rightHand.position.set(0.31, 0.91, -0.30);
+            group.add(leftHand, rightHand);
+
             const leftLeg = makeStickLine(group, color, [
                 new THREE.Vector3(0, 0.72, 0), new THREE.Vector3(-0.16, 0, 0)
             ]);
@@ -807,6 +970,8 @@
             const visitor = {
                 group, label, name: name || 'Visitor',
                 torso, leftArm, rightArm, leftLeg, rightLeg, mouth,
+                tabletGroup, screenMaterial, screenVideo: null, screenTexture: null,
+                screenSharing: false,
                 audioLevel: 0,
                 isMobile: false,
                 nextFootstepAt: 0,
@@ -910,16 +1075,30 @@
                     new THREE.Vector3(0.16 - swing, 0.36, 0),
                     new THREE.Vector3(0.16 - swing * 1.35, 0, 0)
                 ]);
-                setStickLine(visitor.leftArm, [
-                    new THREE.Vector3(0, 1.28, 0),
-                    new THREE.Vector3(-0.18 + armSwing, 1.02, 0),
-                    new THREE.Vector3(-0.28 + armSwing, 0.82, 0)
-                ]);
-                setStickLine(visitor.rightArm, [
-                    new THREE.Vector3(0, 1.28, 0),
-                    new THREE.Vector3(0.18 - armSwing, 1.02, 0),
-                    new THREE.Vector3(0.28 - armSwing, 0.82, 0)
-                ]);
+                if (visitor.screenSharing) {
+                    // Arms bend inward so both hands visibly support the tablet.
+                    setStickLine(visitor.leftArm, [
+                        new THREE.Vector3(0, 1.28, 0),
+                        new THREE.Vector3(-0.23, 1.08, -0.12),
+                        new THREE.Vector3(-0.31, 0.91, -0.30)
+                    ]);
+                    setStickLine(visitor.rightArm, [
+                        new THREE.Vector3(0, 1.28, 0),
+                        new THREE.Vector3(0.23, 1.08, -0.12),
+                        new THREE.Vector3(0.31, 0.91, -0.30)
+                    ]);
+                } else {
+                    setStickLine(visitor.leftArm, [
+                        new THREE.Vector3(0, 1.28, 0),
+                        new THREE.Vector3(-0.18 + armSwing, 1.02, 0),
+                        new THREE.Vector3(-0.28 + armSwing, 0.82, 0)
+                    ]);
+                    setStickLine(visitor.rightArm, [
+                        new THREE.Vector3(0, 1.28, 0),
+                        new THREE.Vector3(0.18 - armSwing, 1.02, 0),
+                        new THREE.Vector3(0.28 - armSwing, 0.82, 0)
+                    ]);
+                }
             }
         }
 
@@ -927,6 +1106,8 @@
             const visitor = remoteVisitors.get(id);
             if (!visitor) return;
             scene.remove(visitor.group);
+            if (visitor.screenVideo) { visitor.screenVideo.pause(); visitor.screenVideo.srcObject = null; }
+            if (visitor.screenTexture) visitor.screenTexture.dispose();
             visitor.group.traverse(object => {
                 if (object.geometry) object.geometry.dispose();
                 if (object.material) {
@@ -1076,6 +1257,10 @@
                 .on('presence', { event: 'leave' }, ({ key }) => removeRemoteVisitor(key))
                 .on('broadcast', { event: 'position' }, ({ payload }) => updateRemoteVisitor(payload))
                 .on('broadcast', { event: 'voice-signal' }, ({ payload }) => handleVoiceSignal(payload))
+                .on('broadcast', { event: 'screen-share-state' }, ({ payload }) => {
+                    if (!payload || payload.to !== visitorId || !payload.from) return;
+                    setRemoteScreenVisible(payload.from, payload.sharing === true);
+                })
                 .subscribe(async status => {
                     if (status === 'SUBSCRIBED') {
                         multiplayerReady = true;
