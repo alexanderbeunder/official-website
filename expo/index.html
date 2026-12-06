@@ -828,13 +828,21 @@
                 const distance = Math.hypot(localPosition.x - visitor.group.position.x, localPosition.z - visitor.group.position.z);
                 const existing = voicePeers.has(peerId);
                 const peer = voicePeers.get(peerId);
-                // Keep shared-tab audio on the same audible radius as voice chat.
-                // The peer connection may remain alive briefly beyond this radius,
-                // but the shared-screen audio must be completely inaudible there.
+                // Apply the voice-chat audible radius to every incoming audio path.
+                // Depending on browser/WebRTC negotiation, a shared-tab audio track
+                // can arrive on the regular audio element instead of the dedicated
+                // screen-audio transceiver. Muting both elements here prevents that
+                // fallback path from leaking sound at a distance. The peer connection
+                // may remain alive out to VOICE_DISCONNECT_DISTANCE for reconnection,
+                // but audio is only audible within VOICE_HEAR_DISTANCE.
+                const canHearAudio = distance <= VOICE_HEAR_DISTANCE;
+                if (peer && peer.audio) {
+                    peer.audio.volume = canHearAudio ? 1 : 0;
+                    peer.audio.muted = !canHearAudio;
+                }
                 if (peer && peer.screenAudio) {
-                    const canHear = distance <= VOICE_DISCONNECT_DISTANCE;
-                    peer.screenAudio.volume = canHear ? 1 : 0;
-                    peer.screenAudio.muted = !canHear;
+                    peer.screenAudio.volume = canHearAudio ? 1 : 0;
+                    peer.screenAudio.muted = !canHearAudio;
                 }
 
                 if (distance <= VOICE_HEAR_DISTANCE) {
