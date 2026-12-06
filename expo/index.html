@@ -211,6 +211,8 @@
         let visitorName = (window.prompt('Welcome to the exhibition! What name should other visitors see?') || '').trim().slice(0, 24);
         if (!visitorName) visitorName = 'Guest ' + visitorId.slice(0, 4);
         const remoteVisitors = new Map();
+        // Cache share-state messages that arrive before the remote avatar is created.
+        const pendingScreenShareStates = new Map();
         let lastPositionBroadcast = 0;
 
         // Proximity voice chat: audio is sent peer-to-peer with WebRTC.
@@ -572,7 +574,11 @@
 
         function setRemoteScreenVisible(peerId, visible) {
             const visitor = remoteVisitors.get(peerId);
-            if (!visitor) return;
+            if (!visitor) {
+                pendingScreenShareStates.set(peerId, !!visible);
+                return;
+            }
+            pendingScreenShareStates.delete(peerId);
             visitor.screenSharing = !!visible;
             if (visitor.tabletGroup) visitor.tabletGroup.visible = !!visible;
             if (visitor.leftHand) visitor.leftHand.visible = !!visible;
@@ -605,9 +611,14 @@
             visitor.screenMaterial.map = texture;
             visitor.screenMaterial.color.set(0xffffff);
             visitor.screenMaterial.needsUpdate = true;
-            // Visibility is controlled by the explicit screen-share-state message.
-            // A reserved video transceiver can exist even when this visitor is not sharing.
+            // The explicit state message is authoritative, but also recover if it was
+            // missed or arrived before the avatar existed: a live, unmuted incoming
+            // video track means the visitor is actively sending a screen.
+            event.track.onunmute = () => setRemoteScreenVisible(peerId, true);
             event.track.onended = () => setRemoteScreenVisible(peerId, false);
+            if (event.track.readyState === 'live' && !event.track.muted) {
+                setRemoteScreenVisible(peerId, true);
+            }
         }
 
         async function stopScreenShare() {
@@ -1024,6 +1035,11 @@
                 lastX: null, lastZ: null
             };
             remoteVisitors.set(id, visitor);
+            if (pendingScreenShareStates.has(id)) {
+                const isSharing = pendingScreenShareStates.get(id);
+                pendingScreenShareStates.delete(id);
+                setRemoteScreenVisible(id, isSharing);
+            }
             return visitor;
         }
 
@@ -1361,7 +1377,10 @@
                         id: key, name: data.name, x: data.x, y: data.y, z: data.z, rotation: data.rotation, isMobile: data.isMobile === true, sitting: data.sitting === true
                     }));
                 })
-                .on('presence', { event: 'leave' }, ({ key }) => removeRemoteVisitor(key))
+                .on('presence', { event: 'leave' }, ({ key }) => {
+                    removeRemoteVisitor(key);
+                    pendingScreenShareStates.delete(key);
+                })
                 .on('broadcast', { event: 'position' }, ({ payload }) => updateRemoteVisitor(payload))
                 .on('broadcast', { event: 'voice-signal' }, ({ payload }) => handleVoiceSignal(payload))
                 .on('broadcast', { event: 'screen-share-state' }, ({ payload }) => {
