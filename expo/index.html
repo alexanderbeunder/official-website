@@ -279,13 +279,27 @@
             if (status) status.textContent = message;
         }
 
-        function sendVoiceSignal(peerId, payload) {
-            if (!multiplayerChannel || !multiplayerReady) return;
-            multiplayerChannel.send({
+        async function sendVoiceSignal(peerId, payload) {
+            if (!multiplayerChannel || !multiplayerReady) return false;
+            const message = {
                 type: 'broadcast',
                 event: 'voice-signal',
                 payload: { from: visitorId, to: peerId, ...payload }
-            });
+            };
+            // Supabase Broadcast acknowledgements plus a short retry reduce
+            // transient signalling loss during joins and mobile network changes.
+            for (let attempt = 0; attempt < 3; attempt++) {
+                try {
+                    const result = await multiplayerChannel.send(message);
+                    if (result === 'ok' || (result && result.status === 'ok')) return true;
+                    console.warn('Voice signal was not acknowledged:', result, { peerId, attempt: attempt + 1 });
+                } catch (error) {
+                    console.warn('Voice signal send failed:', error, { peerId, attempt: attempt + 1 });
+                }
+                await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
+            }
+            setVoiceStatus('Voice connection signalling failed · moving closer or rejoining may help');
+            return false;
         }
 
         function setupIncomingVoiceAnalyser(peer) {
@@ -345,7 +359,9 @@
                 analyserKeepAlive: null,
                 // ICE candidates can arrive before the remote description.
                 pendingCandidates: [],
-                disconnectTimer: null
+                disconnectTimer: null,
+                signalQueue: Promise.resolve(),
+                makingOffer: false
             };
             voicePeers.set(peerId, peer);
 
@@ -368,13 +384,17 @@
                     document.body.appendChild(audio);
                     peer.audio = audio;
                 }
-                const stream = event.streams && event.streams[0];
-                if (stream) {
-                    peer.remoteStream = stream;
-                    audio.srcObject = stream;
-                    setupIncomingVoiceAnalyser(peer);
-                }
-                audio.play().catch(() => setVoiceStatus('Click the page to allow audio playback'));
+                const stream = event.streams && event.streams[0]
+                    ? event.streams[0]
+                    : new MediaStream([event.track]);
+                peer.remoteStream = stream;
+                audio.srcObject = stream;
+                audio.muted = false;
+                audio.volume = 1;
+                setupIncomingVoiceAnalyser(peer);
+                audio.play().catch(() => {
+                    setVoiceStatus('Incoming audio is ready · tap the page once to enable sound');
+                });
             };
 
             pc.onconnectionstatechange = () => {
@@ -390,6 +410,14 @@
 
                 if (state === 'failed' || state === 'closed') {
                     closeVoicePeer(peerId);
+                    // Recreate after a short pause if both visitors are still nearby.
+                    if (state === 'failed') {
+                        setTimeout(() => {
+                            if (voiceEnabled && remoteVisitors.has(peerId) && multiplayerReady) {
+                                updateProximityVoice();
+                            }
+                        }, 1200);
+                    }
                     return;
                 }
 
@@ -424,7 +452,16 @@
             return peer;
         }
 
-        async function handleVoiceSignal(message) {
+        function handleVoiceSignal(message) {
+            if (!message || message.to !== visitorId || !message.from) return Promise.resolve();
+            const peer = getPeerConnection(message.from);
+            peer.signalQueue = peer.signalQueue
+                .then(() => processVoiceSignal(message))
+                .catch(error => console.warn('Queued voice signal failed:', error));
+            return peer.signalQueue;
+        }
+
+        async function processVoiceSignal(message) {
             if (!message || message.to !== visitorId || !message.from) return;
             const peerId = message.from;
             const peer = getPeerConnection(peerId);
@@ -535,7 +572,13 @@
             } else if (nearbyCount === 0) {
                 setVoiceStatus('Mic on · no visitors nearby');
             } else {
-                setVoiceStatus('Mic on · ' + nearbyCount + ' visitor(s) nearby');
+                const connectedCount = Array.from(voicePeers.values())
+                    .filter(peer => peer.pc.connectionState === 'connected').length;
+                if (connectedCount > 0) {
+                    setVoiceStatus('Mic on · ' + connectedCount + ' voice connection(s) active');
+                } else {
+                    setVoiceStatus('Mic on · connecting to ' + nearbyCount + ' nearby visitor(s)…');
+                }
             }
         }
 
@@ -620,6 +663,18 @@
         }
 
         function setupVoiceChat() {
+            const unlockIncomingAudio = () => {
+                voicePeers.forEach(peer => {
+                    if (peer.audio && peer.audio.srcObject) {
+                        peer.audio.play().catch(() => {});
+                    }
+                });
+                if (voiceAudioContext && voiceAudioContext.state === 'suspended') {
+                    voiceAudioContext.resume().catch(() => {});
+                }
+            };
+            document.addEventListener('pointerdown', unlockIncomingAudio, { passive: true });
+            document.addEventListener('touchstart', unlockIncomingAudio, { passive: true });
             const button = document.getElementById('voiceToggle');
             if (button) button.addEventListener('click', toggleVoiceChat);
             setVoiceStatus('Microphone off · enable to talk');
@@ -969,7 +1024,7 @@
 
             supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
             multiplayerChannel = supabaseClient.channel(MULTIPLAYER_CHANNEL, {
-                config: { presence: { key: visitorId }, broadcast: { self: false } }
+                config: { presence: { key: visitorId }, broadcast: { self: false, ack: true } }
             });
 
             multiplayerChannel
