@@ -377,6 +377,9 @@
                 audioSender: null,
                 videoSender: null,
                 screenAudioSender: null,
+                screenAudioTransceiver: null,
+                screenAudio: null,
+                screenAudioStream: null,
                 remoteAudioStream: null,
                 remoteVideoTrack: null
             };
@@ -394,6 +397,7 @@
             peer.videoSender = videoTransceiver.sender;
             // A separate audio sender carries tab/system audio without replacing the mic.
             const screenAudioTransceiver = pc.addTransceiver('audio', { direction: 'sendrecv' });
+            peer.screenAudioTransceiver = screenAudioTransceiver;
             peer.screenAudioSender = screenAudioTransceiver.sender;
             if (localScreenShareStream) {
                 const initialVideoTrack = localScreenShareStream.getVideoTracks()[0];
@@ -417,6 +421,38 @@
             pc.ontrack = event => {
                 if (event.track && event.track.kind === 'video') {
                     attachRemoteScreen(peerId, event);
+                    return;
+                }
+                // Shared-tab audio uses its own playback element so its distance
+                // limit can match voice chat without muting the visitor's microphone.
+                if (event.track && event.track.kind === 'audio' &&
+                    event.transceiver === peer.screenAudioTransceiver) {
+                    if (!peer.screenAudioStream) peer.screenAudioStream = new MediaStream();
+                    if (!peer.screenAudioStream.getTracks().some(track => track.id === event.track.id)) {
+                        peer.screenAudioStream.addTrack(event.track);
+                    }
+                    if (!peer.screenAudio) {
+                        const screenAudio = document.createElement('audio');
+                        screenAudio.autoplay = true;
+                        screenAudio.playsInline = true;
+                        screenAudio.dataset.screenAudioPeer = peerId;
+                        screenAudio.style.display = 'none';
+                        document.body.appendChild(screenAudio);
+                        peer.screenAudio = screenAudio;
+                    }
+                    peer.screenAudio.srcObject = peer.screenAudioStream;
+                    peer.screenAudio.muted = false;
+                    peer.screenAudio.volume = 0;
+                    peer.screenAudio.play().catch(() => {
+                        setVoiceStatus('Shared-screen audio is ready · tap the page once to enable sound');
+                    });
+                    event.track.addEventListener('ended', () => {
+                        if (peer.screenAudio) {
+                            peer.screenAudio.pause();
+                            peer.screenAudio.srcObject = null;
+                        }
+                    }, { once: true });
+                    updateProximityVoice();
                     return;
                 }
                 let audio = peer.audio;
@@ -742,6 +778,11 @@
                 peer.audio.srcObject = null;
                 peer.audio.remove();
             }
+            if (peer.screenAudio) {
+                peer.screenAudio.pause();
+                peer.screenAudio.srcObject = null;
+                peer.screenAudio.remove();
+            }
             voicePeers.delete(peerId);
         }
 
@@ -753,6 +794,13 @@
             for (const [peerId, visitor] of remoteVisitors.entries()) {
                 const distance = Math.hypot(localPosition.x - visitor.group.position.x, localPosition.z - visitor.group.position.z);
                 const existing = voicePeers.has(peerId);
+                const peer = voicePeers.get(peerId);
+                // Voice connections are established at 50 m and retained until
+                // 60 m to avoid dropouts. Shared-tab audio follows that same range.
+                if (peer && peer.screenAudio) {
+                    peer.screenAudio.volume = distance <= VOICE_DISCONNECT_DISTANCE ? 1 : 0;
+                    peer.screenAudio.muted = distance > VOICE_DISCONNECT_DISTANCE;
+                }
 
                 if (distance <= VOICE_HEAR_DISTANCE) {
                     nearbyCount++;
