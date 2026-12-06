@@ -322,8 +322,20 @@
             return false;
         }
 
+        function ensureVoiceAudioContext() {
+            if (!voiceAudioContext) {
+                const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+                if (!AudioContextClass) return null;
+                voiceAudioContext = new AudioContextClass();
+            }
+            if (voiceAudioContext.state === 'suspended') {
+                voiceAudioContext.resume().catch(() => {});
+            }
+            return voiceAudioContext;
+        }
+
         function setupIncomingVoiceAnalyser(peer) {
-            if (!peer || !peer.remoteStream || !voiceAudioContext) return;
+            if (!peer || !peer.remoteStream || !ensureVoiceAudioContext()) return;
             try {
                 if (voiceAudioContext.state === 'suspended') {
                     voiceAudioContext.resume().catch(() => {});
@@ -684,6 +696,18 @@
             event.track.onended = () => setRemoteScreenVisible(peerId, false);
         }
 
+        async function refreshLocalPresence() {
+            if (!multiplayerChannel || !multiplayerReady) return;
+            try {
+                await multiplayerChannel.track({
+                    ...currentVisitorPosition(),
+                    joinedAt: new Date().toISOString()
+                });
+            } catch (error) {
+                console.warn('Could not refresh multiplayer presence:', error);
+            }
+        }
+
         async function sendScreenShareState(peerId, sharing, mode = localScreenShareMode) {
             if (!multiplayerChannel || !multiplayerReady) return false;
             const message = {
@@ -705,9 +729,28 @@
             return false;
         }
 
+        async function attachLocalScreenShareToPeer(peerId) {
+            if (!localScreenShareStream) return;
+            const peer = getPeerConnection(peerId);
+            if (!peer) return;
+            await sendScreenShareState(peerId, true, localScreenShareMode);
+            const videoTrack = localScreenShareStream.getVideoTracks()[0] || null;
+            const audioTrack = localScreenShareStream.getAudioTracks()[0] || null;
+            if (peer.videoSender) {
+                try { await peer.videoSender.replaceTrack(videoTrack); }
+                catch (error) { console.warn('Could not attach screen video for visitor:', peerId, error); }
+            }
+            if (peer.screenAudioSender) {
+                try { await peer.screenAudioSender.replaceTrack(audioTrack); }
+                catch (error) { console.warn('Could not attach screen audio for visitor:', peerId, error); }
+            }
+        }
+
         function changeScreenShareMode(mode) {
             localScreenShareMode = mode === 'stand' ? 'stand' : 'tablet';
-            // The selector remains active while sharing; update every current viewer.
+            // Keep the selected mode in Supabase presence so visitors joining later
+            // receive the same layout without needing the sharer to toggle it again.
+            refreshLocalPresence();
             if (!localScreenShareStream || !multiplayerChannel || !multiplayerReady) return;
             for (const peerId of remoteVisitors.keys()) {
                 sendScreenShareState(peerId, true, localScreenShareMode);
@@ -731,6 +774,7 @@
                 }
                 await sendScreenShareState(peerId, false, localScreenShareMode);
             }
+            await refreshLocalPresence();
             const button = document.getElementById('shareScreenBtn');
             if (button) {
                 button.textContent = '▣ Share tab';
@@ -761,6 +805,7 @@
                 const track = stream.getVideoTracks()[0];
                 if (!track) throw new Error('No screen video track was selected');
                 localScreenShareStream = stream;
+                await refreshLocalPresence();
                 track.addEventListener('ended', () => {
                     if (localScreenShareStream === stream) stopScreenShare();
                 });
@@ -829,8 +874,14 @@
 
             for (const [peerId, visitor] of remoteVisitors.entries()) {
                 const distance = Math.hypot(localPosition.x - visitor.group.position.x, localPosition.z - visitor.group.position.z);
-                const existing = voicePeers.has(peerId);
-                const peer = voicePeers.get(peerId);
+                let existing = voicePeers.has(peerId);
+                let peer = voicePeers.get(peerId);
+                // Screen video must connect at any distance so a large display remains
+                // visible even when the viewer is outside the voice-chat radius.
+                if (visitor.screenSharing && !existing) {
+                    peer = getPeerConnection(peerId);
+                    existing = true;
+                }
                 // Apply the voice-chat audible radius to every incoming audio path.
                 // Depending on browser/WebRTC negotiation, a shared-tab audio track
                 // can arrive on the regular audio element instead of the dedicated
@@ -850,7 +901,9 @@
 
                 if (distance <= VOICE_HEAR_DISTANCE) {
                     nearbyCount++;
-                    if ((voiceEnabled || localScreenShareStream) && !existing) getPeerConnection(peerId);
+                    if ((voiceEnabled || localScreenShareStream || visitor.screenSharing) && !existing) {
+                        getPeerConnection(peerId);
+                    }
                 } else if (distance > VOICE_DISCONNECT_DISTANCE && existing &&
                     !localScreenShareStream && !visitor.screenSharing) {
                     closeVoicePeer(peerId);
@@ -917,15 +970,12 @@
                 // Start/resume the analyser context from this explicit button click.
                 // Desktop browsers may otherwise leave an AudioContext created later
                 // inside the WebRTC ontrack callback suspended.
-                const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-                if (AudioContextClass) {
-                    if (!voiceAudioContext) voiceAudioContext = new AudioContextClass();
-                    if (voiceAudioContext.state === 'suspended') {
-                        await voiceAudioContext.resume();
-                    }
-                    for (const peer of voicePeers.values()) {
-                        if (peer.remoteStream) setupIncomingVoiceAnalyser(peer);
-                    }
+                const analyserContext = ensureVoiceAudioContext();
+                if (analyserContext && analyserContext.state === 'suspended') {
+                    await analyserContext.resume();
+                }
+                for (const peer of voicePeers.values()) {
+                    if (peer.remoteStream) setupIncomingVoiceAnalyser(peer);
                 }
 
                 // A tap/click is also a user gesture: retry playback for peers whose
@@ -968,14 +1018,18 @@
 
         function setupVoiceChat() {
             const unlockIncomingAudio = () => {
+                // Mouth animation must not depend on whether this visitor has enabled
+                // their own microphone. Any interaction can unlock the analyser context.
+                ensureVoiceAudioContext();
                 voicePeers.forEach(peer => {
                     if (peer.audio && peer.audio.srcObject) {
                         peer.audio.play().catch(() => {});
+                        setupIncomingVoiceAnalyser(peer);
+                    }
+                    if (peer.screenAudio && peer.screenAudio.srcObject) {
+                        peer.screenAudio.play().catch(() => {});
                     }
                 });
-                if (voiceAudioContext && voiceAudioContext.state === 'suspended') {
-                    voiceAudioContext.resume().catch(() => {});
-                }
             };
             document.addEventListener('pointerdown', unlockIncomingAudio, { passive: true });
             document.addEventListener('touchstart', unlockIncomingAudio, { passive: true });
@@ -1194,6 +1248,15 @@
             const visitor = createRemoteVisitor(payload.id, payload.name);
             visitor.isMobile = payload.isMobile === true;
             visitor.sitting = payload.sitting === true;
+            if (typeof payload.screenSharing === 'boolean') {
+                setRemoteScreenVisible(
+                    payload.id,
+                    payload.screenSharing,
+                    payload.screenShareMode === 'stand' ? 'stand' : 'tablet'
+                );
+                visitor.screenSharing = payload.screenSharing;
+                visitor.screenSharingMode = payload.screenShareMode === 'stand' ? 'stand' : 'tablet';
+            }
             const oldX = visitor.group.position.x;
             const oldZ = visitor.group.position.z;
             visitor.group.position.x = payload.x;
@@ -1464,6 +1527,8 @@
                     return Math.atan2(-forward.x, -forward.z);
                 })(),
                 sitting: isSitting,
+                screenSharing: !!localScreenShareStream,
+                screenShareMode: localScreenShareMode,
                 isMobile: window.matchMedia('(pointer: coarse)').matches || /Android|iPhone|iPad|iPod|Mobi/i.test(navigator.userAgent)
             };
         }
@@ -1509,8 +1574,15 @@
                             y: Number.isFinite(data.y) ? data.y : 2.5,
                             z: Number.isFinite(data.z) ? data.z : 0,
                             rotation: Number.isFinite(data.rotation) ? data.rotation : 0,
-                            isMobile: data.isMobile === true, sitting: data.sitting === true
+                            isMobile: data.isMobile === true, sitting: data.sitting === true,
+                            screenSharing: data.screenSharing === true,
+                            screenShareMode: data.screenShareMode === 'stand' ? 'stand' : 'tablet'
                         });
+                        if (data.screenSharing === true) {
+                            const peer = getPeerConnection(id);
+                            if (peer) sendScreenShareState(id, true, data.screenShareMode);
+                        }
+                        if (localScreenShareStream) attachLocalScreenShareToPeer(id);
                     });
                     for (const id of remoteVisitors.keys()) {
                         if (!presentIds.has(id)) removeRemoteVisitor(id);
@@ -1518,9 +1590,18 @@
                 })
                 .on('presence', { event: 'join' }, ({ key, newPresences }) => {
                     if (key === visitorId) return;
-                    (newPresences || []).forEach(data => updateRemoteVisitor({
-                        id: key, name: data.name, x: data.x, y: data.y, z: data.z, rotation: data.rotation, isMobile: data.isMobile === true, sitting: data.sitting === true
-                    }));
+                    (newPresences || []).forEach(data => {
+                        updateRemoteVisitor({
+                            id: key, name: data.name, x: data.x, y: data.y, z: data.z,
+                            rotation: data.rotation, isMobile: data.isMobile === true,
+                            sitting: data.sitting === true,
+                            screenSharing: data.screenSharing === true,
+                            screenShareMode: data.screenShareMode === 'stand' ? 'stand' : 'tablet'
+                        });
+                        // A visitor who joins after this person started sharing needs
+                        // both the current display state and a fresh peer connection.
+                        if (localScreenShareStream) attachLocalScreenShareToPeer(key);
+                    });
                 })
                 .on('presence', { event: 'leave' }, ({ key }) => {
                     removeRemoteVisitor(key);
@@ -1536,13 +1617,7 @@
                     if (status === 'SUBSCRIBED') {
                         multiplayerReady = true;
                         await multiplayerChannel.track({
-                            name: visitorName,
-                            x: currentVisitorPosition().x,
-                            y: currentVisitorPosition().y,
-                            z: currentVisitorPosition().z,
-                            rotation: currentVisitorPosition().rotation,
-                            isMobile: currentVisitorPosition().isMobile,
-                            sitting: currentVisitorPosition().sitting,
+                            ...currentVisitorPosition(),
                             joinedAt: new Date().toISOString()
                         });
                     }
@@ -1591,7 +1666,7 @@
         const isMobile = window.matchMedia('(pointer: coarse)').matches || /Android|iPhone|iPad|iPod|Mobi/i.test(navigator.userAgent);
         let moveX = 0, moveZ = 0;
         let moveUp = false, moveDown = false;
-        const mobileMoveSpeed = 0.2; // scaled for this smaller room
+        const mobileMoveSpeed = 12; // world units per second; multiplied by frame delta
 
         // Tweak these two values to tune how the player settles back onto the ground.
         // Higher = faster. Normal terrain-following stays quick for natural downhill walking.
@@ -2582,7 +2657,7 @@ const audioUpdateInterval = setInterval(updateAudio, 100);
             const localStartX = localPlayer.x;
             const localStartZ = localPlayer.z;
             if (controls && controls.isLocked) {
-                const speed = 0.2;
+                const speed = 12 * deltaSeconds; // world units per second, frame-rate independent
                 direction.z = Number(moveForward) - Number(moveBackward);
                 direction.x = Number(moveRight) - Number(moveLeft);
                 direction.normalize();
@@ -2602,10 +2677,10 @@ const audioUpdateInterval = setInterval(updateAudio, 100);
                 const rightZ = -Math.sin(angle);
                 const deltaX = (-moveZ * forwardX) + (moveX * rightX);
                 const deltaZ = (-moveZ * forwardZ) + (moveX * rightZ);
-                camera.position.x += deltaX * mobileMoveSpeed;
-                camera.position.z += deltaZ * mobileMoveSpeed;
+                camera.position.x += deltaX * mobileMoveSpeed * deltaSeconds;
+                camera.position.z += deltaZ * mobileMoveSpeed * deltaSeconds;
 
-                camera.position.y += (Number(moveUp) - Number(moveDown)) * mobileMoveSpeed;
+                camera.position.y += (Number(moveUp) - Number(moveDown)) * mobileMoveSpeed * deltaSeconds;
                 // Same floor/standing-height limit as desktop.
                 camera.position.y = Math.max(getCotopaxiGroundHeight(camera.position.x, camera.position.z) + (isSitting ? SITTING_EYE_OFFSET : STANDING_EYE_OFFSET), camera.position.y);
             }
